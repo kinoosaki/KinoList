@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## v2.0.15
+
+### Fixed
+
+- **Profile follow counts (`profileFollowCount`):** Wait for `.user .banner-content` whose `h1.name` matches the target profile instead of attaching to a previous user's banner during SPA navigation, observe and re-attach the badge if Vue replaces `.banner-content` (on cold loads, route transitions, or same-profile tab switches), retry transient API/rate-limit failures (`429`, `503`, `5xx`, and network errors) instead of giving up silently or displaying `"65536+"`, keep optimistic follow/unfollow count updates across banner re-renders, and prevent stale observer timeouts from disconnecting a newer profile's observer.
+- **Social follow counts (`addFollowCount`):** Reuse the `hohFollowersCount<id>` / `hohFollowingCount<id>` cache keys and request `{id name}` in `hohIDlookup` so `/social` shares cached data with profile banners instead of firing duplicate requests, and skip rendering on `503`, `5xx`, or missing responses instead of showing `"65536+"`.
+- **API caching (`anilistAPI`):** Guard `checkCache()` against storage read failures, stop caching HTTP 200 GraphQL responses that contain `errors`, and deduplicate concurrent in-flight requests sharing the same `cacheKey`, auth, and schema flags.
+
 ## v2.0.14
 
 ### Fixed

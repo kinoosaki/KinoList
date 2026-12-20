@@ -858,6 +858,7 @@ localforage.config({name: script_type.toLowerCase()});
 
 //begin api v2
 const apiCache = localforage.createInstance({name: script_type.toLowerCase(), storeName: "api"});
+const apiInFlight = new Map();
 let apiResetLimit;
 const API_BACKOFF_KEY = "hohApiErrorBackoff";
 
@@ -1079,9 +1080,14 @@ async function anilistAPI(query, queryArgs){
 	const args = new QueryOptions(queryArgs);
 	const options = new RequestOptions(query, args.variables, args.auth, args.internal);
 	if(args.cacheKey && !args.overwrite){
-		const cache = await checkCache(args.cacheKey);
-		if(cache){
-			return cache;
+		try{
+			const cache = await checkCache(args.cacheKey);
+			if(cache){
+				return cache;
+			}
+		}
+		catch(err){
+			console.warn("Could not read API cache item.", err);
 		}
 	}
 	if(apiResetLimit){
@@ -1105,62 +1111,81 @@ async function anilistAPI(query, queryArgs){
 	if(args.internal === true){
 		apiUrl = "https://anilist.co/graphql";
 	}
-	try{
-		const res = await fetch(apiUrl, options);
-		if(args.internal !== true){
-			updateLimit(res);
+	const inFlightKey = (args.cacheKey && !args.overwrite)
+		? args.cacheKey + "|" + (args.auth ? "1" : "0") + "|" + (args.internal ? "1" : "0")
+		: null;
+	if(inFlightKey && apiInFlight.has(inFlightKey)){
+		return apiInFlight.get(inFlightKey);
+	}
+	const executeRequest = async function(){
+		try{
+			const res = await fetch(apiUrl, options);
+			if(args.internal !== true){
+				updateLimit(res);
+			}
+			const data = await res.json();
+			if(res.ok){
+				resetApiErrorBackoff();
+				const hasErrors = data && Array.isArray(data.errors) && data.errors.length > 0;
+				if(args.cacheKey && data && !hasErrors){
+					saveCache(args.cacheKey, data, args.duration)
+						.catch(err => console.warn("Could not save API cache item.",err));
+				}
+			}
+			else{
+				if(data.errors){
+					if(data.errors.some(thing => thing.message === "Invalid token")){//status 400
+						useScripts.accessToken = "";
+						useScripts.save();
+						accessTokenRetractedInfo()
+					}
+				}
+				if(res.status === 429){
+					if(res.headers.has("retry-after")){
+						console.warn(`Exceeded AniList API request limit. Limit resets in ${res.headers.get("retry-after")} seconds.`)
+					}
+					if(res.headers.has("x-ratelimit-reset")){
+						apiResetLimit = res.headers.get("x-ratelimit-reset");
+					}
+					else{
+						apiResetLimit = (NOW()+60*1000)/1000;
+						console.error("Exceeded AniList API burst limit.")
+					}
+				}
+				else if(res.status >= 500){
+					recordApiErrorBackoff();
+					console.error(`AniList API returned ${res.status} ${res.statusText}`)
+				}
+				else if(res.status !== 404){
+					console.error(`AniList API returned ${res.status} ${res.statusText}`)
+				}
+			}
+			return data;
 		}
-		const data = await res.json();
-		if(res.ok){
-			resetApiErrorBackoff();
-			if(args.cacheKey){
-				saveCache(args.cacheKey, data, args.duration)
-					.catch(err => console.warn("Could not save API cache item.",err));
+		catch(e){
+			console.error(e)
+			if(e.message === "NetworkError when attempting to fetch resource."){//assume burst limit has been reached
+				apiResetLimit = (NOW()+60*1000)/1000;
 			}
-		}
-		else{
-			if(data.errors){
-				if(data.errors.some(thing => thing.message === "Invalid token")){//status 400
-					useScripts.accessToken = "";
-					useScripts.save();
-					accessTokenRetractedInfo()
-				}
-			}
-			if(res.status === 429){
-				if(res.headers.has("retry-after")){
-					console.warn(`Exceeded AniList API request limit. Limit resets in ${res.headers.get("retry-after")} seconds.`)
-				}
-				if(res.headers.has("x-ratelimit-reset")){
-					apiResetLimit = res.headers.get("x-ratelimit-reset");
-				}
-				else{
-					apiResetLimit = (NOW()+60*1000)/1000;
-					console.error("Exceeded AniList API burst limit.")
-				}
-			}
-			else if(res.status >= 500){
+			else{
 				recordApiErrorBackoff();
-				console.error(`AniList API returned ${res.status} ${res.statusText}`)
 			}
-			else if(res.status !== 404){
-				console.error(`AniList API returned ${res.status} ${res.statusText}`)
+			return {
+				"data": null,
+				"errors": [{"message": e,"status": null}]
+			};
+		}
+		finally{
+			if(inFlightKey){
+				apiInFlight.delete(inFlightKey);
 			}
 		}
-		return data;
+	};
+	const requestPromise = executeRequest();
+	if(inFlightKey){
+		apiInFlight.set(inFlightKey, requestPromise);
 	}
-	catch(e){
-		console.error(e)
-		if(e.message === "NetworkError when attempting to fetch resource."){//assume burst limit has been reached
-			apiResetLimit = (NOW()+60*1000)/1000;
-		}
-		else{
-			recordApiErrorBackoff();
-		}
-		return {
-			"data": null,
-			"errors": [{"message": e,"status": null}]
-		};
-	}
+	return requestPromise;
 }
 
 /** Runs an API cache checkup weekly */
